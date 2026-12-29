@@ -19,4 +19,4 @@ jobs:
       - name: Byte-compile Python modules
         run: python -m py_compile app.py deepfake_model.py
       - name: Run pytest unit tests
-        run: pytest tests/ -v
+        run: python -m pytest tests/ -v
