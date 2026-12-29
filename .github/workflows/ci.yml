@@ -1,0 +1,22 @@
+name: DeepFake Detector CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install lean test dependencies
+        run: pip install --no-cache-dir flask pillow opencv-python-headless numpy matplotlib python-dotenv pytest
+      - name: Byte-compile Python modules
+        run: python -m py_compile app.py deepfake_model.py
+      - name: Run pytest unit tests
+        run: pytest tests/ -v
