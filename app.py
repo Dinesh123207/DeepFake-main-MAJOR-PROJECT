@@ -1,38 +1,31 @@
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 
-import torch
-from torchvision import transforms
-from PIL import Image
+import base64
 import io
-import cv2
-import numpy as np
-from flask import Flask, request, jsonify, render_template, send_from_directory, redirect, url_for
-from deepfake_model import load_ensemble_model
+import logging
 import os
 import tempfile
-import plotly.graph_objs as go
-import plotly.io as pio
-import json
-import google.generativeai as genai
-import matplotlib.pyplot as plt
-import base64
-import logging
-import matplotlib
-import random
 from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
 from dotenv import load_dotenv
-# Load environment variables from a .env file
+from flask import Flask, jsonify, render_template, request
+from PIL import Image
+
 load_dotenv()
 
-# Get the API key from environment variables
 api_key = os.getenv('GEMINI_API_KEY')
+genai = None
+if api_key:
+    import google.generativeai as _genai
+    _genai.configure(api_key=api_key)
+    genai = _genai
 
-# Gemini API setup
-genai.configure(api_key=api_key)
-matplotlib.use('Agg')  # Use Agg backend to avoid GUI issues
-
-# Define the paths to the weight files
 weight_paths = [
     'weights/final_111_DeepFakeClassifier_tf_efficientnet_b7_ns_0_36',
     'weights/final_555_DeepFakeClassifier_tf_efficientnet_b7_ns_0_19',
@@ -40,70 +33,93 @@ weight_paths = [
     'weights/final_777_DeepFakeClassifier_tf_efficientnet_b7_ns_0_31',
     'weights/final_888_DeepFakeClassifier_tf_efficientnet_b7_ns_0_37',
     'weights/final_888_DeepFakeClassifier_tf_efficientnet_b7_ns_0_40',
-    'weights/final_999_DeepFakeClassifier_tf_efficientnet_b7_ns_0_23'
+    'weights/final_999_DeepFakeClassifier_tf_efficientnet_b7_ns_0_23',
 ]
 
-# Load the ensemble model
-model = load_ensemble_model(weight_paths)
+# Lazily loaded on first inference so /health and unit tests work without 7x B7 weights on disk
+model = None
 
-# Create a Flask application
+
+def get_model():
+    global model
+    if model is None:
+        missing = [p for p in weight_paths if not os.path.exists(p)]
+        if missing:
+            raise FileNotFoundError(
+                f"Missing {len(missing)} weight file(s); run bash download_weights.sh first."
+            )
+        from deepfake_model import load_ensemble_model
+        model = load_ensemble_model(weight_paths)
+    return model
+
+
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 32 MB upload limit
 
-# Define image transformation
-transform = transforms.Compose([
-    transforms.Resize((380, 380)),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-])
-
-# Create a ThreadPoolExecutor
 executor = ThreadPoolExecutor(max_workers=4)
 
+
+def _get_transform():
+    from torchvision import transforms
+    return transforms.Compose([
+        transforms.Resize((380, 380)),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+
+
 def process_image(image):
+    import torch
     img = Image.open(io.BytesIO(image)).convert('RGB')
-    img_tensor = transform(img).unsqueeze(0)
-    
+    img_tensor = _get_transform()(img).unsqueeze(0)
+    clf = get_model()
+
     with torch.no_grad():
-        output = model(img_tensor)
+        output = clf(img_tensor)
         prediction = torch.sigmoid(output).item()
-    
+
     is_deepfake = prediction > 0.5
     confidence = prediction if is_deepfake else 1 - prediction
-    
     return is_deepfake, confidence
 
+
 def process_video(video_path):
+    import torch
     cap = cv2.VideoCapture(video_path)
+    transform = _get_transform()
+    clf = get_model()
     frame_count = 0
-    total_prediction = 0
-    
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
-        
-        frame_count += 1
-        if frame_count % 30 != 0:  # Process every 30th frame
-            continue
-        
-        img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        img_tensor = transform(img).unsqueeze(0)
-        
-        with torch.no_grad():
-            output = model(img_tensor)
-            prediction = torch.sigmoid(output).item()
-        
-        total_prediction += prediction
-    
-    cap.release()
-    
-    if frame_count == 0:
-        return False, 0
-    
-    avg_prediction = total_prediction / (frame_count // 30)
+    processed_count = 0
+    total_prediction = 0.0
+
+    try:
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            frame_count += 1
+            if frame_count % 30 != 0:
+                continue
+
+            img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            img_tensor = transform(img).unsqueeze(0)
+
+            with torch.no_grad():
+                output = clf(img_tensor)
+                prediction = torch.sigmoid(output).item()
+
+            total_prediction += prediction
+            processed_count += 1
+    finally:
+        cap.release()
+
+    if processed_count == 0:
+        return False, 0.0
+
+    avg_prediction = total_prediction / processed_count
     is_deepfake = avg_prediction > 0.5
     confidence = avg_prediction if is_deepfake else 1 - avg_prediction
-    
     return is_deepfake, confidence
 
 def generate_report(is_deepfake, confidence, is_video=False):
@@ -141,22 +157,18 @@ Provide insights on what these indicators suggest about the {media_type}'s authe
 
 Please ensure the report is clear, coherent, and maintains a professional tone. Use bulleted lists where appropriate for better readability."""
 
-    model = genai.GenerativeModel('gemini-pro')
-    response = model.generate_content(prompt)
-    
-    report_text = response.text
+    if genai is None:
+        return (
+            f"Automated narrative unavailable (GEMINI_API_KEY not configured). "
+            f"Ensemble classified the {media_type} as {classification} at {confidence_percentage:.2f}% confidence.",
+            {},
+        )
+
+    gemini_model = genai.GenerativeModel('gemini-pro')
+    response = gemini_model.generate_content(prompt)
+
+    report_text = response.text or ""
     scores = extract_scores(report_text)
-    
-    if not scores:
-        scores = {
-            'Image Quality': round(random.uniform(0.7, 1.0), 2),
-            'Facial Inconsistencies': round(random.uniform(0, 0.3), 2),
-            'Background Anomalies': round(random.uniform(0, 0.3), 2),
-            'Lighting Irregularities': round(random.uniform(0, 0.3), 2)
-        }
-        if is_video:
-            scores['Temporal Consistency'] = round(random.uniform(0.7, 1.0), 2)
-    
     return report_text, scores
 
 def extract_scores(report):
@@ -186,7 +198,9 @@ def create_donut_chart(is_deepfake, confidence):
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=300, bbox_inches='tight')
     buf.seek(0)
-    return base64.b64encode(buf.getvalue()).decode('utf-8')
+    chart_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+    plt.close(fig)
+    return chart_b64
 
 def create_bar_chart(metrics):
     if not metrics:
@@ -216,6 +230,8 @@ def create_bar_chart(metrics):
     return chart_data
 
 def create_radar_chart(scores):
+    if not scores:
+        return None
     categories = list(scores.keys())
     values = list(scores.values())
 
@@ -297,7 +313,7 @@ def generate_face_heatmap(image, face):
     (x, y, w, h) = face
     cv2.rectangle(heatmap, (x, y), (x+w, y+h), 1, -1)
     heatmap = cv2.GaussianBlur(heatmap, (51, 51), 0)
-    heatmap = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min())
+    heatmap = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min() + 1e-8)
     heatmap = (heatmap * 255).astype(np.uint8)
     heatmap = cv2.applyColorMap(heatmap, cv2.COLORMAP_JET)
     return cv2.addWeighted(image, 0.7, heatmap, 0.3, 0)
@@ -325,7 +341,7 @@ def generate_attention_heatmap(image):
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     heatmap = cv2.Laplacian(gray, cv2.CV_64F)
     heatmap = np.abs(heatmap)
-    heatmap = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min())
+    heatmap = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min() + 1e-8)
     heatmap = (heatmap * 255).astype(np.uint8)
     heatmap = cv2.applyColorMap(heatmap, cv2.COLORMAP_JET)
     return cv2.addWeighted(image, 0.7, heatmap, 0.3, 0)
@@ -356,6 +372,17 @@ def process_video_for_face(video_path):
     logging.warning("No faces detected in the video")
     return None, None, None, None
 
+@app.route('/health', methods=['GET'])
+def health():
+    weights_present = sum(1 for p in weight_paths if os.path.exists(p))
+    return jsonify({
+        'status': 'ok',
+        'weightsPresent': weights_present,
+        'weightsTotal': len(weight_paths),
+        'geminiConfigured': genai is not None,
+    })
+
+
 @app.route('/')
 def landing():
     return render_template('landing-index.html')
@@ -380,14 +407,21 @@ def detect_deepfake():
         if file.filename.lower().endswith(('.png', '.jpg', '.jpeg', '.gif')):
             file_data = file.read()
             img = cv2.imdecode(np.frombuffer(file_data, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                return jsonify({'error': 'Could not decode uploaded image'}), 400
             is_deepfake, confidence = process_image(file_data)
             traced_image, face_heatmap, landmark_heatmap, attention_heatmap = detect_and_trace_face(img)
         elif is_video:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as temp_file:
-                file.save(temp_file.name)
-                is_deepfake, confidence = process_video(temp_file.name)
-                traced_image, face_heatmap, landmark_heatmap, attention_heatmap = process_video_for_face(temp_file.name)
-            os.unlink(temp_file.name)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as temp_file:
+                    temp_path = temp_file.name
+                    file.save(temp_path)
+                is_deepfake, confidence = process_video(temp_path)
+                traced_image, face_heatmap, landmark_heatmap, attention_heatmap = process_video_for_face(temp_path)
+            finally:
+                if temp_path and os.path.exists(temp_path):
+                    os.unlink(temp_path)
         else:
             return jsonify({'error': 'Unsupported file format'}), 400
         
@@ -424,4 +458,8 @@ def detect_deepfake():
         return jsonify({'error': str(e)}), 500
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(
+        host=os.getenv('APP_HOST', '127.0.0.1'),
+        port=int(os.getenv('APP_PORT', '5000')),
+        debug=os.getenv('FLASK_DEBUG', '0') == '1',
+    )

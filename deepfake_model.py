@@ -22,7 +22,10 @@ class EnsembleModel(nn.Module):
         super().__init__()
         self.models = nn.ModuleList([DeepFakeClassifier() for _ in model_paths])
         for model, path in zip(self.models, model_paths):
-            state_dict = torch.load(path, map_location='cpu')
+            try:
+                state_dict = torch.load(path, map_location='cpu', weights_only=True)
+            except TypeError:
+                state_dict = torch.load(path, map_location='cpu')
             if 'state_dict' in state_dict:
                 state_dict = state_dict['state_dict']
             # Remove 'module.' prefix if present
