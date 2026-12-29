@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/readme-hero.svg" width="100%" alt="DeepFake-main-MAJOR-PROJECT — Project Banner" />
+</p>
+
 # DeepFake Detection Web Application
 
 ## Detailed Summary
